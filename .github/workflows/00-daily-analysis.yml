@@ -34,8 +34,9 @@ jobs:
     # 兼容误将 STOCK_LIST 配到同名 Environment variables 的场景；
     # 推荐位置仍是 Settings -> Secrets and variables -> Actions -> Repository variables。
     environment: STOCK_LIST
-    # 添加超时限制，防止任务卡死
-    timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
+    # Job 级超时兜底。分析 step 内部已按 ANALYSIS_ATTEMPT_TIMEOUT_MINUTES 做单次超时 + 重试，
+    # 这里的上限要能容下「最多 ANALYSIS_MAX_ATTEMPTS 次尝试」的总时长（默认 2×20 分钟 + 环境准备余量）。
+    timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '45') }}
     
     steps:
       - name: 随机延迟（避免固定时间访问）
@@ -487,14 +488,43 @@ jobs:
             echo "⚡ 已启用强制运行模式（跳过交易日检查）"
           fi
 
-          # 执行分析
-          if [ "$MODE" = "market-only" ]; then
-            python main.py --market-review $FORCE_RUN_ARG
-          elif [ "$MODE" = "stocks-only" ]; then
-            python main.py --no-market-review $FORCE_RUN_ARG
-          else
-            python main.py $FORCE_RUN_ARG
-          fi
+          # 执行分析（单次超时 + 失败自动重试）
+          # 背景：偶发的数据源 TCP stall（如东方财富 RemoteDisconnected 后 fallback 请求无有效超时）
+          # 会让大盘复盘阶段无限阻塞，最终撞满 job 超时被强杀且零产出。这里用 coreutils `timeout`
+          # 给每次尝试封顶（SIGTERM 后 30s 宽限再 SIGKILL），超时/失败则重试，避免单次网络抖动毁掉整份报告。
+          ATTEMPT_TIMEOUT_MINUTES="${{ vars.ANALYSIS_ATTEMPT_TIMEOUT_MINUTES || '20' }}"
+          MAX_ATTEMPTS="${{ vars.ANALYSIS_MAX_ATTEMPTS || '2' }}"
+
+          case "$MODE" in
+            market-only) ANALYSIS_ARGS="--market-review $FORCE_RUN_ARG" ;;
+            stocks-only) ANALYSIS_ARGS="--no-market-review $FORCE_RUN_ARG" ;;
+            *)           ANALYSIS_ARGS="$FORCE_RUN_ARG" ;;
+          esac
+
+          attempt=1
+          rc=1
+          while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
+            echo "▶️ 分析尝试 $attempt/$MAX_ATTEMPTS（单次超时 ${ATTEMPT_TIMEOUT_MINUTES} 分钟）"
+            set +e
+            timeout -k 30s "${ATTEMPT_TIMEOUT_MINUTES}m" python main.py $ANALYSIS_ARGS
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "✅ 分析成功（尝试 $attempt/$MAX_ATTEMPTS）"
+              break
+            fi
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+              echo "⏱️ 第 $attempt 次尝试超过 ${ATTEMPT_TIMEOUT_MINUTES} 分钟被终止（rc=$rc，疑似数据源网络 stall）"
+            else
+              echo "❌ 第 $attempt 次尝试失败（退出码 $rc）"
+            fi
+            attempt=$((attempt + 1))
+            if [ "$attempt" -le "$MAX_ATTEMPTS" ]; then
+              echo "⏳ 15s 后重试..."
+              sleep 15
+            fi
+          done
+          exit $rc
       
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
