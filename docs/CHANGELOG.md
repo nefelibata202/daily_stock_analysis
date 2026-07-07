@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 大盘统计数据源 `AkshareFetcher.get_market_stats` 的 `ak.stock_zh_a_spot_em` / `ak.stock_zh_a_spot`（新浪全市场快照）改为经 `_akshare_call_with_timeout` 封顶（90s）；此前裸调无请求级超时，上游 stall 时会吃满每日分析 workflow 单次超时预算导致整份报告零产出（rc=124），现降级为可捕获异常、市场统计缺失但报告照常产出。
 - [改进] 通知报告的分析结果摘要不再展开 AI 决策信号明细，完整信号保留在个股详情和单股报告中。
 - [新功能] #1595 P1.5 新增 Provider Cache Capability Registry，按 provider、api surface、gateway 和 verification status 建模 prompt cache 能力，未知 OpenAI-compatible route 默认 telemetry only。
 - [改进] #1595 P1 新增 prompt cache telemetry / analysis-path hints / diagnostics 最小配置，默认不改变 provider 请求 shape，并复用 LLM usage HMAC secret 做 domain-separated cache hint 派生。
